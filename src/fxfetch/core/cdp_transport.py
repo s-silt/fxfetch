@@ -123,7 +123,10 @@ class CDPMux:
         command_timeout: float,
     ) -> CDPMux:
         _local_endpoint(endpoint)
-        node = Path(playwright.__file__).parent / "driver" / ("node.exe" if os.name == "nt" else "node")
+        playwright_file = playwright.__file__
+        if not playwright_file:
+            raise FxfetchError("browser_unavailable", "Playwright package path is unavailable")
+        node = Path(playwright_file).parent / "driver" / ("node.exe" if os.name == "nt" else "node")
         process = await asyncio.create_subprocess_exec(
             str(node),
             "-e",

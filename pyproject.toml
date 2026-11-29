@@ -37,14 +37,45 @@ fxfetch = ["web/static/*", "templates/**/*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+markers = [
+  "acceptance: end-to-end UI, browser, Android, or container acceptance tests",
+]
 
 [tool.ruff]
 target-version = "py311"
 line-length = 110
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "B", "UP"]
+select = ["E", "F", "I", "B", "UP", "C901", "ASYNC"]
 ignore = ["E501"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 25
+
+[tool.ruff.lint.per-file-ignores]
+# Existing high-complexity modules scheduled for incremental decomposition;
+# new modules and refactored routers must stay within max-complexity = 25.
+"src/fxfetch/core/browser_capture.py" = ["C901"]
+"src/fxfetch/core/workflow.py" = ["C901"]
+"src/fxfetch/core/http_client.py" = ["C901"]
+"src/fxfetch/core/web_apk.py" = ["C901"]
+"src/fxfetch/core/discovery.py" = ["C901"]
+"src/fxfetch/core/offline.py" = ["C901"]
+"src/fxfetch/core/task_evidence_*.py" = ["C901"]
+"src/fxfetch/core/analysis_evidence_filter.py" = ["C901"]
+"src/fxfetch/core/browser_*.py" = ["C901"]
+"src/fxfetch/core/public_dns.py" = ["C901"]
+"src/fxfetch/core/network.py" = ["C901"]
+"src/fxfetch/core/qr.py" = ["C901"]
+"src/fxfetch/service.py" = ["C901"]
+"src/fxfetch/cli.py" = ["C901"]
+"src/fxfetch/windows_browser_sandbox.py" = ["C901"]
+"src/fxfetch/web/api.py" = ["C901"]
+"src/fxfetch/icon_search/*.py" = ["C901"]
+"src/fxfetch/core/script_package.py" = ["C901"]
+"src/fxfetch/core/browser_click_state.py" = ["ASYNC240"]
+"src/fxfetch/core/cdp_transport.py" = ["ASYNC109"]
+"tests/*" = ["C901", "ASYNC"]
 
 [tool.pyright]
 include = ["src"]

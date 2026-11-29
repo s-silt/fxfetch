@@ -1,5 +1,24 @@
 # HTTP API v1
 
+## 本地样本库与公开索引
+
+这组接口使用现有登录会话。POST 同时校验 Origin 和 CSRF。
+
+| 接口 | 用法 |
+| --- | --- |
+| `POST /api/local-catalog/records` | 提交 `apk_sha256`、`app_name` 和可选的包名、签名摘要、来源、图标 dHash、参考备注。按所属范围和 APK 摘要更新。默认仅当前会话可见。显式设置 `shared: true` 会写入本机持久共享库，其他登录会话也可检索这条记录。 |
+| `POST /api/local-catalog/search` | 通过 `query`、`package_name`、`cert_sha256` 或 `icon_dhash` 检索当前会话及共享库，返回 `items`。文本匹配使用 FTS5，并支持字面子串匹配。 |
+| `POST /api/local-catalog/icon-search` | 以 multipart 的 `file` 上传单张图片。服务在受限本地进程中计算 dHash，再返回相近记录、图标距离和匹配依据。 |
+| `POST /api/free-intel/search` | 提交 `query` 和可选 `sources`。默认只查 `local`。显式指定 `crtsh`、`urlscan` 或 `threatfox` 才向对应服务发送查询。每个来源每次最多请求一次，各来源错误分别列在 `errors`。 |
+
+共享库由操作者手工维护。包名或签名与同名参考记录有差异时，结果列出具体差异。图标距离与差异标记供人工核对。旧版独立目录中的手工记录迁移为共享参考。会话私有记录到期后，在目录启动或下次写入时清理。
+
+公开索引查询每服务同时运行一组，每来源在独立进程中执行，响应限 1,500,000 字节。结果仅返回索引记录。ThreatFox 从服务根目录的私有 `icon-search.json` 读取 `threatfox_key`，缺少该字段时返回 `threatfox_unconfigured`。[ThreatFox 认证说明](https://threatfox.abuse.ch/api/#auth-key)
+
+## 任务事件流
+
+`GET /api/jobs/{id}/events` 为任务所属会话提供 SSE。首个 `job` 事件返回当前公开快照，后续只在快照改变时发送。采集和正在进行的归档、构建、分析、候选子任务结束后关闭。会话到期或退出时结束流。订阅和重连仅查询已有任务。
+
 ## 模型设置
 
 以下接口须登录，两个 POST 另须同源 Origin 和 CSRF；不接受客户端提供供应商地址或密钥。

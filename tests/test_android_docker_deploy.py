@@ -17,6 +17,15 @@ def model(tmp_path_factory):
     if docker is None:
         pytest.skip("Docker Compose CLI is not installed; no daemon is required")
     private = tmp_path_factory.mktemp("synthetic-compose-paths")
+    # Compose versions differ in how they serialize boolean defaults in config JSON.
+    # Render both settings alongside the real mount so the security check distinguishes them.
+    reference = private / "bind-reference.json"
+    reference_mounts = [
+        {"type": "bind", "source": str(private), "target": target, "bind": {"create_host_path": create}}
+        for target, create in (("/allow-create", True), ("/require-existing", False))
+    ]
+    reference_service = {"image": "scratch", "volumes": reference_mounts}
+    reference.write_text(json.dumps({"services": {"bind-reference": reference_service}}), encoding="utf-8")
     environ = {
         **os.environ,
         "FXFETCH_ANDROID_STATE": str(private / "vm"),
@@ -24,7 +33,7 @@ def model(tmp_path_factory):
     }
     result = subprocess.run(
         [docker, "compose", "-f", str(ROOT / "deploy/android-docker/compose.yaml"),
-         "config", "--format", "json"],
+         "-f", str(reference), "config", "--format", "json"],
         env=environ, check=True, capture_output=True, text=True, timeout=20,
     )
     return json.loads(result.stdout)
@@ -57,7 +66,14 @@ def test_api_has_no_hypervisor_device_or_privileged_host_access(model):
         assert all("docker.sock" not in str(mount) for mount in service["volumes"])
     credentials = [mount for mount in api["volumes"] if mount["type"] == "bind"]
     assert len(credentials) == 1
-    assert all(mount["read_only"] and not mount["bind"]["create_host_path"] for mount in credentials)
+    modes = {
+        mount["target"]: (mount.get("bind") or {}).get("create_host_path")
+        for mount in model["services"]["bind-reference"]["volumes"]
+    }
+    assert modes["/require-existing"] != modes["/allow-create"]
+    credential = credentials[0]
+    assert credential["target"] == "/run/fxfetch-worker" and credential["read_only"] is True
+    assert (credential.get("bind") or {}).get("create_host_path") == modes["/require-existing"]
     assert {mount["target"] for mount in worker["volumes"]} == {"/state"}
 
 

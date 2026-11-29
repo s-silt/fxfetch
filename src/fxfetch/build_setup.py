@@ -107,6 +107,7 @@ def load_builder(root: Path) -> WebApkBuilder:
             signing_keystore=private / "application.p12",
             signing_password_file=private / "password",
             scratch_root=private / "scratch",
+            dex_cache_dir=private / "dex-cache",
         ))
     )
 

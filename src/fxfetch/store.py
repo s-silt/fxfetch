@@ -6,15 +6,14 @@ import hashlib
 import json
 import secrets
 import sqlite3
-import threading
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
 
 from .core.errors import FxfetchError
 from .retention import initialize as initialize_retention
+from .sqlite_connections import SQLiteConnections
 
 TERMINAL = {"completed", "cancelled", "interrupted"}
 PROGRESS_TIMING = (
@@ -31,15 +30,20 @@ def json_text(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
 
 
+_SCHEMA_VERSION = 1
+
+
 class Store:
     def __init__(self, root: Path):
         self.root = root.absolute()
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = self.root / "service.sqlite3"
-        self.lock = threading.RLock()
+        self._db = SQLiteConnections(self.path)
+        self.lock = self._db.write_lock
         with self.connect() as db:
             db.executescript("""
                 PRAGMA journal_mode=WAL;
+                BEGIN IMMEDIATE;
                 CREATE TABLE IF NOT EXISTS sessions (
                     id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, csrf TEXT NOT NULL, expires REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS images (
@@ -86,21 +90,35 @@ class Store:
             if "used" not in {row[1] for row in db.execute("PRAGMA table_info(images)")}:
                 db.execute("ALTER TABLE images ADD COLUMN used INTEGER NOT NULL DEFAULT 0")
             initialize_retention(db)
+            self._apply_migrations(db)
 
-    @contextmanager
-    def connect(self) -> Iterator[sqlite3.Connection]:
-        with self.lock:
-            db = sqlite3.connect(self.path, timeout=10)
-            db.row_factory = sqlite3.Row
-            try:
-                db.execute("BEGIN IMMEDIATE")
-                yield db
-                db.commit()
-            except Exception:
-                db.rollback()
-                raise
-            finally:
-                db.close()
+    @staticmethod
+    def _apply_migrations(db: sqlite3.Connection) -> None:
+        version = int(db.execute("PRAGMA user_version").fetchone()[0])
+        if version < 1:
+            for index, table, columns in (
+                ("idx_sessions_expires", "sessions", "expires"),
+                ("idx_images_owner_expires_used", "images", "owner, expires, used"),
+                ("idx_images_expires", "images", "expires"),
+                ("idx_jobs_state_created", "jobs", "state, created"),
+                ("idx_jobs_owner_archived_created", "jobs", "owner, archived, created"),
+                ("idx_continuations_child_id", "continuations", "child_id"),
+                ("idx_builds_job_state", "builds", "job_id, state"),
+                ("idx_builds_state_created", "builds", "state, created"),
+                ("idx_artifacts_job_id", "artifacts", "job_id"),
+                ("idx_analyses_job_state", "analyses", "job_id, state"),
+            ):
+                db.execute(f"CREATE INDEX IF NOT EXISTS {index} ON {table}({columns})")
+            db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+
+    def close(self) -> None:
+        self._db.close()
+
+    def connect(self) -> AbstractContextManager[sqlite3.Connection]:
+        return self._db.write()
+
+    def read_connect(self) -> AbstractContextManager[sqlite3.Connection]:
+        return self._db.read()
 
     def restart_interrupt(self) -> None:
         with self.connect() as db:
@@ -120,7 +138,7 @@ class Store:
             )
 
     def session(self, digest: str) -> dict | None:
-        with self.connect() as db:
+        with self.read_connect() as db:
             row = db.execute(
                 "SELECT * FROM sessions WHERE token_hash=? AND expires>?", (digest, time.time())
             ).fetchone()
@@ -145,7 +163,7 @@ class Store:
             db.execute("DELETE FROM sessions WHERE id=?", (owner,))
 
     def image(self, owner: str, image_id: str) -> dict:
-        with self.connect() as db:
+        with self.read_connect() as db:
             row = db.execute(
                 "SELECT * FROM images WHERE id=? AND owner=? AND expires>?", (image_id, owner, time.time())
             ).fetchone()
@@ -175,7 +193,7 @@ class Store:
 
     def replay_job(self, owner: str, idem: str, request_value: dict) -> dict | None:
         digest = hashlib.sha256(json_text(request_value).encode()).hexdigest()
-        with self.connect() as db:
+        with self.read_connect() as db:
             row = db.execute("SELECT * FROM jobs WHERE owner=? AND idem=?", (owner, idem)).fetchone()
             if row is None:
                 return None
@@ -214,7 +232,7 @@ class Store:
             return self._job(row), True
 
     def continuation_children(self, owner: str, parent_id: str) -> list[dict]:
-        with self.connect() as db:
+        with self.read_connect() as db:
             return [
                 dict(row)
                 for row in db.execute(
@@ -292,7 +310,7 @@ class Store:
         return result
 
     def get_job(self, owner: str, identifier: str, *, include_archived: bool = False) -> dict:
-        with self.connect() as db:
+        with self.read_connect() as db:
             row = db.execute("SELECT * FROM jobs WHERE id=? AND owner=?", (identifier, owner)).fetchone()
             if row is None or (row["archived"] and not include_archived):
                 raise FxfetchError("not_found", "Job is unavailable")
@@ -311,7 +329,7 @@ class Store:
             return result
 
     def list_jobs(self, owner: str) -> list[dict]:
-        with self.connect() as db:
+        with self.read_connect() as db:
             return [
                 self._job(row)
                 for row in db.execute(
@@ -648,7 +666,7 @@ class Store:
         return identifier
 
     def artifact(self, owner: str, job_id: str, identifier: str) -> dict:
-        with self.connect() as db:
+        with self.read_connect() as db:
             row = db.execute(
                 "SELECT * FROM artifacts WHERE id=? AND job_id=? AND owner=? AND EXISTS (SELECT 1 FROM jobs WHERE jobs.id=artifacts.job_id AND jobs.archived=0)",
                 (identifier, job_id, owner),
@@ -703,7 +721,7 @@ class Store:
             return self._build(db.execute("SELECT * FROM builds WHERE id=?", (identifier,)).fetchone())
 
     def get_build(self, owner: str, job_id: str, identifier: str) -> dict:
-        with self.connect() as db:
+        with self.read_connect() as db:
             row = db.execute(
                 "SELECT * FROM builds WHERE id=? AND job_id=? AND owner=? AND EXISTS (SELECT 1 FROM jobs WHERE jobs.id=builds.job_id AND jobs.archived=0)",
                 (identifier, job_id, owner),
@@ -713,7 +731,7 @@ class Store:
             return self._build(row)
 
     def replay_build(self, owner: str, job_id: str, idem: str, url: str) -> dict | None:
-        with self.connect() as db:
+        with self.read_connect() as db:
             row = db.execute(
                 "SELECT * FROM builds WHERE owner=? AND job_id=? AND idem=? AND EXISTS (SELECT 1 FROM jobs WHERE jobs.id=builds.job_id AND jobs.archived=0)",
                 (owner, job_id, idem),

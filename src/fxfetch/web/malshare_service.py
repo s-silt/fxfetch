@@ -77,6 +77,8 @@ class SampleService:
                 db.execute("ALTER TABLE malshare_actions ADD COLUMN provider TEXT NOT NULL DEFAULT 'malshare'")
             db.execute('''CREATE TRIGGER IF NOT EXISTS malshare_expiry AFTER DELETE ON searches BEGIN
                 DELETE FROM malshare_actions WHERE search_id=OLD.id; END''')
+            db.execute('CREATE INDEX IF NOT EXISTS idx_malshare_actions_search_id ON malshare_actions(search_id)')
+            db.execute('CREATE INDEX IF NOT EXISTS idx_malshare_actions_status_created ON malshare_actions(status, created)')
 
     def recover(self) -> None:
         """Keep interrupted attempts terminal even when their worker published bytes before exit."""

@@ -64,7 +64,8 @@ class JobService:
         self.workflow = workflow or AcquisitionPolicy(settings.limits, proxy, browser_root=settings.root)
         self.builder = builder or WebApkBuilder()
         self._stop = threading.Event()
-        self._wake = threading.Event()
+        self._wake_events: dict[str, threading.Event] = {"collect": threading.Event(), "build": threading.Event()}
+        self._wake = self._wake_events["collect"]
         self._mutex = threading.RLock()
         self._cancels: dict[str, threading.Event] = {}
         self._data_package_active: set[str] = set()
@@ -89,16 +90,26 @@ class JobService:
             self._threads.append(worker)
             worker.start()
 
+    def _signal_worker(self, kind: str | None = None) -> None:
+        if kind is None:
+            for event in self._wake_events.values():
+                event.set()
+            return
+        event = self._wake_events.get(kind)
+        if event is not None:
+            event.set()
+
     def close(self) -> None:
         with self._mutex:
             self._stop.set()
             self.analysis.stop_locked()
-            self._wake.set()
+            self._signal_worker()
             for event in self._cancels.values():
                 event.set()
         for thread in self._threads:
             thread.join(timeout=25)
         if not any(thread.is_alive() for thread in self._threads):
+            self.store.close()
             self._instance_lock.release()
 
     def _probe_chrome(self) -> None:
@@ -269,7 +280,7 @@ class JobService:
                     # The worker takes this same mutex: an unrecorded input is never runnable.
                     self.store.fail_pending_job(job["id"])
                     raise
-            self._wake.set()
+            self._signal_worker("collect")
         return self.get_job(owner, job["id"])
 
     def get_job(self, owner: str, identifier: str) -> dict:
@@ -488,7 +499,7 @@ class JobService:
                 except Exception:
                     self.store.fail_pending_job(job["id"])
                     raise
-            self._wake.set()
+            self._signal_worker("collect")
             return self.get_job(owner, job["id"])
 
     @staticmethod
@@ -533,7 +544,7 @@ class JobService:
                         pass  # Refuse replaced links; never follow them during cleanup.
                     except OSError as error:
                         log.warning("image_cleanup_failed exception_type=%s", type(error).__name__)
-            self._wake.set()
+            self._signal_worker()
         return {"cleared": count}
 
     def cancel_job(self, owner: str, identifier: str) -> dict:
@@ -576,7 +587,7 @@ class JobService:
             )
             if result["state"] == "queued":
                 result["progress"] = self._queued_progress(result, self.settings.limits.build_timeout)
-            self._wake.set()
+            self._signal_worker("build")
             return result
 
     def get_build(self, owner: str, job_id: str, identifier: str) -> dict:
@@ -617,8 +628,9 @@ class JobService:
                     cancel = threading.Event()
                     self._cancels[item["id"]] = cancel
             if item is None:
-                self._wake.wait(1)
-                self._wake.clear()
+                wake = self._wake_events[kind]
+                wake.wait(1)
+                wake.clear()
                 continue
             try:
                 if kind == "collect":

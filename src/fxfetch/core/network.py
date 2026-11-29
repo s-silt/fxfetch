@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, fields, replace
@@ -14,6 +15,8 @@ from .limits import Limits
 from .proxy import LocalConnectProxy
 from .public_dns import DefaultPublicDNSResolver
 from .workflow import Workflow, WorkflowResult
+
+log = logging.getLogger(__name__)
 
 # Only transport failures before any observed response can change egress.
 _DEFAULT_LIMITS = Limits()
@@ -224,8 +227,8 @@ class AcquisitionPolicy:
                         if callable(mark_failed):
                             try:
                                 mark_failed("progress_observer_failed")
-                            except Exception:
-                                pass
+                            except Exception as mark_err:
+                                log.debug("progress_observer_mark_failed exception_type=%s", type(mark_err).__name__)
 
             emit(
                 {
