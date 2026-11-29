@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python-version: "3.11"
+            browser-constraints: ""
+          - python-version: "3.12"
+            browser-constraints: "-c requirements.lock"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements.lock
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -c requirements.lock -e ".[dev]"
+          # The 3.12 browser lock includes pyee 14, which requires Python 3.12.
+          python -m pip install ${{ matrix.browser-constraints }} -e ".[browser]"
+          python -m pip check
+
+      - name: Check lockfile consistency
+        run: python scripts/check_locks.py
+
+      - name: Lint with ruff
+        run: python -m ruff check src tests scripts/check_locks.py
+
+      - name: Type-check with pyright
+        run: python -m pyright src
+
+      - name: Run unit and integration tests
+        run: python -m pytest -q
+
+      - name: Build and verify signed offline APKs with and without the DEX cache
+        if: matrix.python-version == '3.12'
+        run: python -m pytest -q tests/web_apk_toolchain_acceptance.py

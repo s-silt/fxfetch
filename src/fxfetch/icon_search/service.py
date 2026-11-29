@@ -96,8 +96,13 @@ class IconSearchService:
                 id TEXT PRIMARY KEY, owner TEXT NOT NULL, idem TEXT NOT NULL, digest TEXT NOT NULL,
                 created REAL NOT NULL, finished REAL, state TEXT NOT NULL, hidden INTEGER DEFAULT 0,
                 result TEXT NOT NULL, UNIQUE(owner,idem))''')
+            db.execute('PRAGMA journal_mode=WAL')
+            db.execute('PRAGMA synchronous=NORMAL')
+            db.execute('PRAGMA busy_timeout=10000')
             if 'evidence_digest' not in {row[1] for row in db.execute('PRAGMA table_info(searches)')}:
                 db.execute('ALTER TABLE searches ADD COLUMN evidence_digest TEXT')
+            db.execute('CREATE INDEX IF NOT EXISTS idx_searches_owner_created ON searches(owner, created)')
+            db.execute('CREATE INDEX IF NOT EXISTS idx_searches_state_created ON searches(state, created)')
 
     @contextmanager
     def db(self) -> Iterator[sqlite3.Connection]:

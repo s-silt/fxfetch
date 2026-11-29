@@ -25,6 +25,7 @@ _PATHS = {
     "signing_keystore",
     "signing_password_file",
     "scratch_root",
+    "dex_cache_dir",
     "offline_font_path",
     "offline_font_license_path",
 }

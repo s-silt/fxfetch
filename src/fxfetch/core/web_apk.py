@@ -24,6 +24,14 @@ import tldextract
 from .offline_connection import write_connection_page
 from .offline_font import MAX_BUNDLE_BYTES, FontResult, apply_offline_font
 from .process_limits import jvm_memory_options, run_limited
+from .web_apk_assets import (
+    apply_offline_icon,
+    dex_cache_path,
+    optimize_offline_images,
+    restore_dex_cache,
+    store_dex_cache,
+    write_offline_manifest,
+)
 
 _PSL = tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None, include_psl_private_domains=True)
 _TEMPLATE = Path(__file__).resolve().parents[1] / "templates" / "android-webview"
@@ -170,6 +178,7 @@ class WebApkSettings:
     offline_font_sha256: str | None = None
     offline_font_size: int | None = None
     offline_font_git_blob_sha1: str | None = None
+    dex_cache_dir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -198,6 +207,8 @@ class BuildResult:
     offline_content_reason: str | None = None
     resource_bytes: int = 0
     resource_files: int = 0
+    dex_cache_hit: bool = False
+    custom_icon_applied: bool = False
 
 
 class _BuildStopped(Exception):
@@ -309,6 +320,13 @@ class WebApkBuilder:
             content_kind, content_reason, font_result, resource_bytes, resource_files = self._prepare_offline(
                 scratch, url, offline_dir
             )
+            custom_icon_applied = content_kind == "site_snapshot" and apply_offline_icon(scratch)
+            resource_bytes -= optimize_offline_images(scratch)
+            # The manifest is optional for the current sanitizer layout. Preserve site content
+            # and the font license even when no bytes remain for the index.
+            if write_offline_manifest(scratch, max_bytes=MAX_BUNDLE_BYTES - resource_bytes):
+                resource_bytes += (scratch / "assets" / "site" / "manifest.json").stat().st_size
+                resource_files += 1
             classes, dex = scratch / "classes", scratch / "dex"
             classes.mkdir()
             dex.mkdir()
@@ -318,7 +336,7 @@ class WebApkBuilder:
                 if key.upper() in {"SYSTEMROOT", "WINDIR", "PATH", "TEMP", "TMP"}
             }
             java = [tools["java"], *jvm_memory_options(), "-Xmx512m", f"-Djava.io.tmpdir={scratch}"]
-            commands = [
+            aapt_commands = [
                 [
                     tools["aapt2"],
                     "compile",
@@ -340,22 +358,19 @@ class WebApkBuilder:
                     str(scratch / "assets"),
                     str(scratch / "resources.zip"),
                 ],
-                [
-                    tools["javac"],
-                    *jvm_memory_options(launcher=True),
-                    "-J-Xmx512m",
-                    "-encoding",
-                    "UTF-8",
-                    "-source",
-                    "8",
-                    "-target",
-                    "8",
-                    "-bootclasspath",
-                    tools["android_jar"],
-                    "-d",
-                    str(classes),
-                    str(scratch / "MainActivity.java"),
-                ],
+            ]
+            compile_options = ["-encoding", "UTF-8", "-source", "8", "-target", "8"]
+            dex_options = ["--release", "--min-api", "24"]
+            javac_command = [
+                tools["javac"],
+                *jvm_memory_options(launcher=True),
+                "-J-Xmx512m",
+                *compile_options,
+                "-bootclasspath",
+                tools["android_jar"],
+                "-d",
+                str(classes),
+                str(scratch / "MainActivity.java"),
             ]
 
             def execute(command: list[str]) -> bool:
@@ -384,29 +399,46 @@ class WebApkBuilder:
                 return True
 
             stage("build_compiling")
-            for command in commands:
+            for command in aapt_commands:
                 if not execute(command):
                     return BuildResult(
                         "cancelled" if cancel and cancel.is_set() else "failed", "build_command_failed"
                     )
-            class_files = [str(path) for path in classes.rglob("*.class")]
-            if not class_files or not execute(
-                java
-                + [
-                    "-cp",
-                    tools["d8"],
-                    "com.android.tools.r8.D8",
-                    "--release",
-                    "--min-api",
-                    "24",
-                    "--lib",
-                    tools["android_jar"],
-                    "--output",
-                    str(dex),
-                    *class_files,
-                ]
-            ):
-                return BuildResult("failed", "dex_failed")
+            dex_cache_file = (
+                dex_cache_path(
+                    settings.dex_cache_dir,
+                    scratch / "MainActivity.java",
+                    tools,
+                    compile_options,
+                    dex_options,
+                )
+                if settings.dex_cache_dir is not None
+                else None
+            )
+            dex_cache_hit = dex_cache_file is not None and restore_dex_cache(dex_cache_file, dex / "classes.dex")
+            if not dex_cache_hit:
+                if not execute(javac_command):
+                    return BuildResult(
+                        "cancelled" if cancel and cancel.is_set() else "failed", "build_command_failed"
+                    )
+                class_files = [str(path) for path in classes.rglob("*.class")]
+                if not class_files or not execute(
+                    java
+                    + [
+                        "-cp",
+                        tools["d8"],
+                        "com.android.tools.r8.D8",
+                        *dex_options,
+                        "--lib",
+                        tools["android_jar"],
+                        "--output",
+                        str(dex),
+                        *class_files,
+                    ]
+                ):
+                    return BuildResult("failed", "dex_failed")
+                if dex_cache_file is not None and (dex / "classes.dex").is_file():
+                    store_dex_cache(dex_cache_file, dex / "classes.dex")
             with zipfile.ZipFile(scratch / "base.apk", "a", compression=zipfile.ZIP_DEFLATED) as archive:
                 archive.write(dex / "classes.dex", "classes.dex")
             assert settings.signing_keystore is not None and settings.signing_password_file is not None
@@ -497,6 +529,8 @@ class WebApkBuilder:
                 offline_content_reason=content_reason,
                 resource_bytes=resource_bytes,
                 resource_files=resource_files,
+                dex_cache_hit=dex_cache_hit,
+                custom_icon_applied=custom_icon_applied,
             )
         except _BuildStopped as error:
             return BuildResult(error.state, error.code)

@@ -97,6 +97,8 @@ def _windows_job(memory_bytes: int) -> tuple[Any, Any]:
             ("peak_job", ctypes.c_size_t),
         ]
 
+    if sys.platform != "win32":
+        raise RuntimeError("Windows job objects are only supported on win32")
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateJobObjectW.restype = wintypes.HANDLE
     kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]

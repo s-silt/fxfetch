@@ -126,9 +126,12 @@ class ResourceReference:
 
 
 class _Resources(BoundedHTMLParser):
-    def __init__(self, source: str) -> None:
+    def __init__(self, source: str, saved: Mapping[str, Path] | None) -> None:
         super().__init__("offline_html_limit")
         self.source = source
+        self.saved = saved
+        self.icon: ResourceReference | None = None
+        self.icon_relative = False
         self.references: list[ResourceReference] = []
         self.has_base = False
         self.relative: set[str] = set()
@@ -139,7 +142,14 @@ class _Resources(BoundedHTMLParser):
         try:
             url = validate_url(urljoin(self.source, raw))
             reference = ResourceReference(url, kind)
-            if _origin(url) == _origin(self.source) and reference not in self.references:
+            if _origin(url) != _origin(self.source):
+                return
+            if kind == "icon":
+                if self.saved is None or self.icon is not None or url not in self.saved:
+                    return
+                self.icon = reference
+                self.icon_relative = not urlsplit(raw).scheme
+            elif reference not in self.references:
                 self.references.append(reference)
                 if not urlsplit(raw).scheme:
                     self.relative.add(url)
@@ -155,6 +165,9 @@ class _Resources(BoundedHTMLParser):
             self.add(values["src"] or "", "image")
         if tag == "link" and "stylesheet" in (values.get("rel") or "").lower().split() and values.get("href"):
             self.add(values["href"] or "", "css")
+        if self.saved is not None and tag == "link" and "icon" in (values.get("rel") or "").lower().split():
+            if values.get("href"):
+                self.add(values["href"] or "", "icon")
 
     def handle_endtag(self, tag: str) -> None:
         self.end_budget(tag)
@@ -167,14 +180,20 @@ class _Resources(BoundedHTMLParser):
             self.references = [
                 reference for reference in self.references if reference.url not in self.relative
             ]
+        if self.icon is not None and not (self.has_base and self.icon_relative):
+            image = ResourceReference(self.icon.url, "image")
+            if image in self.references:
+                self.references[self.references.index(image)] = self.icon
+            elif len(self.references) < MAX_RESOURCES:
+                self.references.append(self.icon)
 
 
 def resource_references(
-    data: bytes, source_url: str, content_type: str | None = None
+    data: bytes, source_url: str, content_type: str | None = None, *, saved: Mapping[str, Path] | None = None,
 ) -> list[ResourceReference]:
     if len(data) > MAX_HTML_INPUT_BYTES:
         raise FxfetchError("offline_html_limit", "Offline HTML exceeds parser byte budget")
-    parser = _Resources(validate_url(source_url))
+    parser = _Resources(validate_url(source_url), saved)
     try:
         parser.feed(decode_html(data, content_type).text)
         parser.close()
@@ -365,13 +384,15 @@ class OfflineBundle:
                 raise FxfetchError("offline_html_limit", "Saved HTML exceeds snapshot limit")
             data = html_path.read_bytes()
             decoded = decode_html(data, html_content_type)
-            references = resource_references(data, source_url, html_content_type)
+            # Include an explicitly declared icon only while processing material already on disk.
+            references = resource_references(data, source_url, html_content_type, saved=resources)
             if len(references) > MAX_RESOURCES:
                 result.reasons.append("resource_limit")
             output_dir.mkdir(parents=True, exist_ok=True)
             assets = output_dir / "assets"
             assets.mkdir(exist_ok=True)
             images: dict[str, str] = {}
+            icon_link = ""
             css = NEUTRAL_CSS
             source_bytes = 0
             for reference in references[:MAX_RESOURCES]:
@@ -411,6 +432,8 @@ class OfflineBundle:
                         continue
                     target.write_bytes(raw)
                     images[reference.url] = "assets/" + name
+                    if reference.kind == "icon":
+                        icon_link = f'<link rel="icon" href="assets/{name}">'
                     if target not in result.files:
                         result.files.append(target)
                         written += len(raw)
@@ -433,7 +456,9 @@ class OfflineBundle:
             document = (
                 '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="'
                 + html.escape(csp, quote=True)
-                + '"><link rel="stylesheet" href="assets/style.css"></head><body>'
+                + '"><link rel="stylesheet" href="assets/style.css">'
+                + icon_link
+                + "</head><body>"
                 + body
                 + "</body></html>"
             )

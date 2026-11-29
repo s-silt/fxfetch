@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,8 @@ from .task_evidence_tls import validate_tls_summary
 from .task_evidence_tls_policy import valid_fallback_summary
 from .web_evidence_io import check_ancestors, is_reparse
 from .web_evidence_schema import EvidenceError, strict_json
+
+log = logging.getLogger(__name__)
 
 _METADATA_LIMIT = 16 * 1024
 
@@ -191,8 +194,8 @@ def finalize_package(
         }
         try:
             write_package_metadata(directory, metadata)
-        except Exception:
-            pass
+        except (OSError, ValueError) as exc:
+            log.debug("write_package_metadata_failed exception_type=%s", type(exc).__name__)
         return metadata
 
 

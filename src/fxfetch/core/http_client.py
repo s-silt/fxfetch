@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import ipaddress
+import logging
 import os
 import socket
 import ssl
@@ -32,6 +33,8 @@ from .tls_evidence import (
     MAX_CERTIFICATE_TOTAL,
     save_leaf_der,
 )
+
+log = logging.getLogger(__name__)
 
 _DEFAULT_LIMITS = Limits()
 MAX_RESPONSE_HEADER_BYTES = 64 * 1024
@@ -221,8 +224,8 @@ class HttpClient:
                     if callable(failed):
                         try:
                             failed("transport_observer_failed")
-                        except Exception:
-                            pass
+                        except Exception as mark_err:
+                            log.debug("transport_observer_mark_failed exception_type=%s", type(mark_err).__name__)
             if on_transport_event is not None and on_transport_event != observer:
                 try:
                     on_transport_event(value)
@@ -231,8 +234,8 @@ class HttpClient:
                     if callable(failed):
                         try:
                             failed("transport_observer_failed")
-                        except Exception:
-                            pass
+                        except Exception as mark_err:
+                            log.debug("transport_observer_mark_failed exception_type=%s", type(mark_err).__name__)
 
         partial = destination.with_name(destination.name + ".partial")
         if destination.exists() or partial.exists():
