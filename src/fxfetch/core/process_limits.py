@@ -119,6 +119,14 @@ def _windows_job(memory_bytes: int) -> tuple[Any, Any]:
     return kernel, job
 
 
+def _close_idle_pipes(process: subprocess.Popen[bytes] | None, readers: list[threading.Thread]) -> None:
+    if process is None:
+        return
+    for i, stream in enumerate((process.stdout, process.stderr)):
+        if stream is not None and (i >= len(readers) or not readers[i].is_alive()):
+            stream.close()
+
+
 def run_limited(
     command: list[str],
     *,
@@ -140,6 +148,7 @@ def run_limited(
     job = kernel = None
     process: subprocess.Popen[bytes] | None = None
     result = ProcessResult(None)
+    readers: list[threading.Thread] = []
     kwargs: dict[str, Any] = {}
     try:
         if os.name == "nt":
@@ -183,11 +192,12 @@ def run_limited(
         output_limit = Event()
 
         def drain(stream: Any, buffer: bytearray) -> None:
-            while block := stream.read(8192):
-                remaining = max_output_bytes - len(buffer)
-                buffer.extend(block[: max(0, remaining)])
-                if len(block) > remaining:
-                    output_limit.set()
+            with stream:
+                while block := stream.read(8192):
+                    remaining = max_output_bytes - len(buffer)
+                    buffer.extend(block[: max(0, remaining)])
+                    if len(block) > remaining:
+                        output_limit.set()
 
         readers = [
             threading.Thread(target=drain, args=(stream, buffer), daemon=True)
@@ -246,3 +256,4 @@ def run_limited(
     finally:
         if job is not None and kernel is not None:
             kernel.CloseHandle(job)
+        _close_idle_pipes(process, readers)

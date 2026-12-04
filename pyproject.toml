@@ -32,7 +32,7 @@ fxfetch = "fxfetch.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-fxfetch = ["web/static/*", "templates/**/*"]
+fxfetch = ["web/static/*", "templates/**/*", "core/landing_page_policy.v1.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

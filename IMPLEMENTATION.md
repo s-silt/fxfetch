@@ -438,3 +438,7 @@ Docker 迁移使用已关机源盘的独立 qcow2 副本，逻辑内容比对与
 私有收据位于 `.runtime/android-worker/`、`.runtime/docker-worker/`、`.runtime/android-docker-api/`、`.runtime/live-download-20261029/` 及 `.runtime/service/`，不随源码交付。详细旧记录可查 Git 历史。
 
 部署见 [Windows Docker](deploy/android-docker/README.md) 和 [LAN 入口](deploy/android-docker/WINDOWS_LAN.md)；接口见 [API](API.md)，工程验收要求见 [任务书](TASKBOOK.md)。
+
+## 已保存页面的结构分类与候选顺序
+
+`analyze-data` 在交接回执的材料条目中记录 `landing_page`。每个任务最多分类八份完整 HTML，使用同次采集保存的跳转和响应头信号。`shape` 描述页面形态。人工候选面板按离线模型给出的现有 ID 排序，操作员点击后仍走原有下载授权和预算。两仓的 `tests/fixtures/fxbridge_v1` 保存同一批 20 个合成边界归档，生产方测试逐个验证原始摘要和交接结果。
