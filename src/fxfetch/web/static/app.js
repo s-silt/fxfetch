@@ -712,7 +712,10 @@
       parent.type = "button"; parent.onclick = () => viewRelatedJob(job.input.parent_job_id);
       content.append(parent);
     }
-    const candidates = job.download_candidates || [];
+    const original = job.download_candidates || [];
+    const priority = new Map((job.download_candidate_order || []).map((id, i) => [id, i]));
+    const candidates = [...original].sort(({id: firstId}, {id: secondId}) =>
+      (priority.get(firstId) ?? priority.size) - (priority.get(secondId) ?? priority.size));
     if (!candidates.length && !job.continuation_child_job_id) return;
     const panel = node("section", "details continuation-panel");
     panel.append(node("h3", "", "选择下载地址"));

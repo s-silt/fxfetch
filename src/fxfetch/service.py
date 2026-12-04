@@ -24,6 +24,7 @@ from .analysis_service import AnalysisService
 from .config import Settings
 from .core.classify import classify_input, normalize_entry_url
 from .core.errors import FxfetchError
+from .core.landing_review import manual_candidate_order
 from .core.network import AcquisitionPolicy
 from .core.process_limits import run_limited
 from .core.proxy import LocalConnectProxy
@@ -344,6 +345,7 @@ class JobService:
             and "selection_candidates" not in result
         )
         job["download_candidates"] = self.download_candidates(job)
+        job["download_candidate_order"] = manual_candidate_order(job["download_candidates"], result)
         children = self.store.continuation_children(owner, identifier)
         child_id = next(
             (item["child_id"] for item in children if item["state"] in {"queued", "running"}), None

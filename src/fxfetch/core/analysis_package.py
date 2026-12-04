@@ -12,6 +12,7 @@ from ..build_setup import _private_directory
 from .analysis_handoff import write_handoff
 from .analysis_har import json_bytes, project_har
 from .analysis_materials import MaterialSources, analysis_suffix
+from .landing_review import LandingReview
 from .task_evidence_provenance import parse_observations
 from .task_evidence_schema import MAX_TASK_OBSERVATIONS_BYTES
 from .task_evidence_verify import verify_task_archive
@@ -53,7 +54,7 @@ def _copy_archive(source: Path, target: Path, max_bytes: int, deadline: float) -
 
 def _project_materials(
     bundle: zipfile.ZipFile, manifest: dict[str, Any], inputs: Path, har_size: int, deadline: float,
-    sources: MaterialSources,
+    sources: MaterialSources, landing: LandingReview,
 ) -> list[dict[str, Any]]:
     mapping: list[dict[str, Any]] = []
     total = har_size
@@ -76,6 +77,8 @@ def _project_materials(
             if len(raw) != record["size"] or hashlib.sha256(raw).hexdigest() != record["sha256"]:
                 raise EvidenceError("task_evidence_material_mismatch")
             name = f"material-{index:04d}{suffix}"
+            if (assessment := landing.assess(raw, suffix, record, provenance)) is not None:
+                item["landing_page"] = assessment
             (inputs / name).write_bytes(raw)
             item["analysis_path"] = f"input/{name}"
             item["analysis_location_prefix"] = f"web/{name}"
@@ -112,6 +115,7 @@ def prepare_analysis(
                 (inputs / "observed.har").write_bytes(har)
             mapping = _project_materials(
                 bundle, manifest, inputs, len(har) if references else 0, deadline, MaterialSources(rows),
+                LandingReview(har, references, rows),
             )
         _check_time(deadline)
         receipt: dict[str, Any] = {
