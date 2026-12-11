@@ -63,7 +63,10 @@ def project_capture(capture: BrowserCaptureResult, url: str) -> WorkflowResult:
     """Keep browser acquisition facts distinct from the generated APK path."""
     result = WorkflowResult(capture.outcome, capture.reason_code, capture.coverage)
     result.collector_mode = "android_chrome"
-    result.artifacts = [Artifact(a.kind, a.path, a.sha256, a.size, a.url) for a in capture.artifacts]
+    result.artifacts = [
+        Artifact(a.kind, a.path, a.sha256, a.size, a.url, a.request_ref)
+        for a in capture.artifacts
+    ]
     result.attempts = [Attempt("android", url, result.outcome, result.reason_code, result.coverage)]
     result.hops = [dict(row, chain="android", mode="android_chrome") for row in capture.responses]
     result.bodies = list(capture.partials)
