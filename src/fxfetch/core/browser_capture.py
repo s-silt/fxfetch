@@ -45,6 +45,12 @@ from .limits import Limits
 from .offline import MAX_RESOURCE_BYTES, MAX_RESOURCE_TOTAL, MAX_RESOURCES, OfflineBundle
 from .page_qr import MAX_DECODE_SECONDS, MAX_IMAGE_TOTAL, MAX_IMAGES, decode_saved_image, discover_images
 from .script_content import script_content_candidates
+from .sideload_signals import (
+    EXTRACT_VISIBLE_SURFACE_JS,
+    SideloadSignalCollector,
+    build_sideload_init_script,
+    redact_handoff_url,
+)
 from .web_journal import EvidenceJournal
 
 READ_BYTES = 64 * 1024
@@ -88,6 +94,7 @@ class CapturedPackage:
     sha256: str
     url: str
     requires_session: str = "unknown"
+    request_ref: str | None = None
 
 
 @dataclass
@@ -107,6 +114,9 @@ class BrowserCaptureResult:
     tls_verification: str = "required"
     tls_policy: str = "strict"
     tls_fallback_used: bool = False
+    rendered_visible_text: dict[str, Any] | None = None
+    clipboard_writes: list[dict[str, Any]] = field(default_factory=list)
+    download_triggers: list[dict[str, Any]] = field(default_factory=list)
 
 
 async def capture_browser(
@@ -147,6 +157,8 @@ async def capture_browser(
     deadline = time.monotonic() + min(600.0, limits.chain_timeout)
     requests = redirects = body_bytes = candidate_number = interactions = web_bytes = 0
     ready: dict[str, str] = {}
+    page_sessions: set[str] = set()
+    isolated_world_supported = False
     tls_sessions: set[str] = set()
     request_numbers: dict[tuple[str, str], int] = {}
     web_observer = (
@@ -184,6 +196,22 @@ async def capture_browser(
     qr_seconds = 0.0
     runtime_diagnostics = RuntimeDiagnostics(output_dir)
     progress = BrowserProgress()
+    sideload_collector = SideloadSignalCollector()
+    sideload_init_script = build_sideload_init_script(sideload_collector.binding_name)
+
+    def emit_sideload_events(records: list[tuple[str, dict[str, Any]]]) -> None:
+        if not records:
+            return
+        for kind, fields in records:
+            if web_observer is not None:
+                web_observer.journal_event(kind, **fields)
+            elif journal is not None:
+                try:
+                    journal.append(kind, {**(observation_context or {}), **fields})
+                except Exception:
+                    journal.failed = True
+                    if "journal_write_failed" not in journal.gaps:
+                        journal.gaps.append("journal_write_failed")
 
     def check() -> None:
         if cancel.is_set():
@@ -321,6 +349,45 @@ async def capture_browser(
             if web_observer is not None:
                 web_observer.initial_frame(session, frame)
         await send(session, "Runtime.enable")
+        binding_added = False
+        try:
+            await send(session, "Runtime.addBinding", {"name": sideload_collector.binding_name})
+            binding_added = True
+            await send(
+                session,
+                "Page.addScriptToEvaluateOnNewDocument",
+                {"source": sideload_init_script},
+            )
+            emit_sideload_events(
+                [
+                    (
+                        "sideload_hooks_installed",
+                        {
+                            "session_id": session,
+                            "target_type": str(data["targetInfo"].get("type", "")),
+                        },
+                    )
+                ]
+            )
+        except (CDPCommandError, FxfetchError) as error:
+            if binding_added:
+                try:
+                    await send(session, "Runtime.removeBinding", {"name": sideload_collector.binding_name})
+                except (CDPCommandError, FxfetchError):
+                    sideload_collector.add_gap("sideload_binding_cleanup_failed")
+            sideload_collector.add_gap("sideload_hook_install_failed")
+            emit_sideload_events(
+                [
+                    (
+                        "sideload_signal_gap",
+                        {
+                            "code": "sideload_hook_install_failed",
+                            "detail": error.code if isinstance(error, FxfetchError) else error.category,
+                            "session_id": session,
+                        },
+                    )
+                ]
+            )
         await send(session, "Network.enable")
         await send(session, "Network.setCacheDisabled", {"cacheDisabled": True})
         await send(session, "Network.setBypassServiceWorker", {"bypass": True})
@@ -359,6 +426,8 @@ async def capture_browser(
             )
             await send(session, "Emulation.setTouchEmulationEnabled", {"enabled": True})
         ready[data["targetInfo"]["targetId"]] = session
+        if data["targetInfo"].get("type") == "page":
+            page_sessions.add(session)
         target_ready.set()
         await send(session, "Runtime.runIfWaitingForDebugger")
 
@@ -448,7 +517,21 @@ async def capture_browser(
                 artifact = output_dir / "artifacts" / f"{digest.hexdigest()}.{kind}"
                 artifact.parent.mkdir(exist_ok=True)
                 partial.replace(artifact)
-                result.artifacts.append(CapturedPackage(kind, artifact, size, digest.hexdigest(), url))
+                pkg_request_ref = (
+                    web_observer.request_ref(session, request_id)
+                    if web_observer is not None
+                    else f"browser:{session}:{request_id}"
+                )
+                result.artifacts.append(
+                    CapturedPackage(
+                        kind,
+                        artifact,
+                        size,
+                        digest.hexdigest(),
+                        url,
+                        request_ref=pkg_request_ref,
+                    )
+                )
                 emit(
                     "download_progress",
                     url,
@@ -770,6 +853,18 @@ async def capture_browser(
                 await send(session, "Fetch.failRequest", {"requestId": request_id, "errorReason": "Aborted"})
                 raise FxfetchError("request_limit", "Browser request budget exhausted before dispatch")
             if urlsplit(url).scheme not in {"http", "https"}:
+                if urlsplit(url).scheme.lower() in {"itms-services", "intent", "market", "itms-apps"}:
+                    emit_sideload_events(
+                        sideload_collector.record_download_trigger(
+                            channel="browser_custom_scheme",
+                            mechanism="custom_scheme_navigation",
+                            trigger_phase="auto_load",
+                            target_url=url,
+                            document_url=entry_url,
+                            request_ref=f"browser:{session}:{request_id}",
+                            unverified_reason="custom_scheme_not_fetched",
+                        )
+                    )
                 if web_observer is not None:
                     web_observer.record_unsupported_request(session, event)
                 await send(
@@ -870,6 +965,33 @@ async def capture_browser(
         if disclosed_html_response(url, headers, event.get("resourceType", ""), url in script_content_targets):
             candidate = False
             result.responses[-1]["disposition_handling"] = "inline_disclosed_html"
+        is_profile_or_plist = (
+            urlsplit(url).path.lower().endswith((".mobileconfig", ".plist"))
+            or "x-apple-aspen-config" in headers.get("content-type", "").lower()
+        )
+        if 200 <= status < 300 and (candidate or is_profile_or_plist):
+            resp_ref = (
+                web_observer.request_ref(session, request_id)
+                if web_observer is not None
+                else f"browser:{session}:{request_id}"
+            )
+            emit_sideload_events(
+                sideload_collector.record_download_trigger(
+                    channel="browser_attachment_stream",
+                    mechanism="http_package_response",
+                    trigger_phase="auto_load",
+                    target_url=url,
+                    document_url=entry_url,
+                    request_ref=resp_ref,
+                    content_type=headers.get("content-type", ""),
+                    content_disposition=headers.get("content-disposition", ""),
+                    unverified_reason=(
+                        "passive_web_download_not_captured"
+                        if purpose == "web"
+                        else "package_bytes_not_captured"
+                    ),
+                )
+            )
         if purpose == "web":
             if status in {401, 403, 429} or status >= 400:
                 if event["request"].get("method") != "HEAD" and status not in {204, 205}:
@@ -963,7 +1085,12 @@ async def capture_browser(
         elif method == "Security.certificateError":
             schedule(handle_certificate_error(session, data))
         elif method == "Target.detachedFromTarget" and isinstance(data.get("sessionId"), str):
-            tls_control.detached(data["sessionId"])
+            detached_sid = data["sessionId"]
+            tls_control.detached(detached_sid)
+            page_sessions.discard(detached_sid)
+            for tid, sid in tuple(ready.items()):
+                if sid == detached_sid:
+                    ready.pop(tid, None)
         elif method in {"Network.loadingFinished", "Network.loadingFailed"}:
             failed_url = tls_control.network_settled(session, data.get("requestId")) or ""
             if method == "Network.loadingFailed" and tls_control.unhandled_network_error(data.get("errorText")):
@@ -978,9 +1105,40 @@ async def capture_browser(
             web_observer.frame_navigated(session, data.get("frame", {}))
         elif method == "Network.requestWillBeSent" and web_observer is not None:
             web_observer.network_request(session, data)
+        elif method == "Runtime.bindingCalled" and data.get("name") == sideload_collector.binding_name:
+            try:
+                emit_sideload_events(
+                    sideload_collector.handle_binding_payload(data.get("payload"), session_id=session)
+                )
+            except (ValueError, UnicodeError, TypeError):
+                sideload_collector.add_gap("sideload_binding_dispatch_error")
+                emit_sideload_events([("sideload_signal_gap", {"code": "sideload_binding_dispatch_error"})])
         elif method == "Runtime.exceptionThrown":
             runtime_diagnostics.observe_exception(data)
         elif method in {"Browser.downloadWillBegin", "Page.downloadWillBegin"}:
+            dl_url = data.get("url")
+            dl_name = data.get("suggestedFilename")
+            dl_guid = data.get("guid")
+            if isinstance(dl_url, str) and dl_url:
+                try:
+                    dl_scheme = urlsplit(dl_url).scheme.lower()
+                except ValueError:
+                    dl_scheme = ""
+                is_client = dl_scheme in {"blob", "data"}
+                emit_sideload_events(
+                    sideload_collector.record_download_trigger(
+                        channel="client_synthesized_download" if is_client else "browser_attachment_stream",
+                        mechanism="blob_or_data_download" if is_client else "browser_download_event",
+                        trigger_phase="auto_load",
+                        target_url=dl_url,
+                        document_url=entry_url,
+                        suggested_filename=dl_name if isinstance(dl_name, str) else None,
+                        unverified_reason=(
+                            "client_blob_or_data_not_persisted" if is_client else "browser_download_denied"
+                        ),
+                        guid=dl_guid if isinstance(dl_guid, str) else None,
+                    )
+                )
             if purpose == "web":
                 result.outcome, result.reason_code = "failed", "unsupported_download_response"
                 if web_observer is not None:
@@ -1079,6 +1237,7 @@ async def capture_browser(
         # request and redirect. Validate this selected navigation before dispatch too.
         validate_url(candidate.url)
         await snapshot_and_qr(pages, scan_qr=False, dom_package_sources={candidate.source_url})
+        await _capture_visible_pre_nav(pages)
         if content_link:
             followed_script_content.add(candidate.source_url.partition("#")[0])
             followed_script_content.add(candidate.url.partition("#")[0])
@@ -1207,6 +1366,7 @@ async def capture_browser(
                 raise FxfetchError("interaction_limit", "Download interaction budget exhausted")
             identity, item = next(iter(candidates.items()))
             interactions += 1
+            await _capture_visible_pre_nav(pages)
             emit("download_action", sources[identity], action_number=interactions, action="click")
             try:
                 await controlled(item.click(
@@ -1245,6 +1405,258 @@ async def capture_browser(
                 return None
             url = resource_aliases[url]
         return None
+
+    def _safe_origin(raw_url: str) -> tuple[str, str | None, int | None] | None:
+        try:
+            parsed = urlsplit(raw_url)
+            return (parsed.scheme.lower(), parsed.hostname, parsed.port)
+        except ValueError:
+            return None
+
+    def _norm_url_for_match(raw_url: str) -> str:
+        base = raw_url.partition("#")[0]
+        try:
+            parsed = urlsplit(base)
+            if parsed.scheme and parsed.netloc and not parsed.path:
+                return f"{base}/"
+        except ValueError:
+            return base
+        return base
+
+    async def _capture_visible_pre_nav(pages: list[Page]) -> None:
+        if cancel.is_set() or deadline - time.monotonic() <= 0.4:
+            return
+        try:
+            await asyncio.wait_for(
+                capture_visible_surface(pages, settle=False),
+                timeout=min(0.6, max(0.15, deadline - time.monotonic() - 0.1)),
+            )
+        except (FxfetchError, PlaywrightError, TimeoutError, ValueError, UnicodeError):
+            sideload_collector.add_gap("visible_text_prenav_capture_failed")
+            emit_sideload_events([("sideload_signal_gap", {"code": "visible_text_prenav_capture_failed"})])
+
+    async def _eval_isolated_visible_surface(
+        page_url: str,
+        page_origin: tuple[str, str | None, int | None],
+        frame_gaps: list[str],
+    ) -> list[dict[str, Any]] | None:
+        """Execute visible DOM extraction inside a fresh CDP isolated world via existing CDPMux."""
+        nonlocal isolated_world_supported
+        if mux is None or (not page_sessions and not ready):
+            return None
+        candidate_sessions = tuple(page_sessions) if page_sessions else tuple(ready.values())
+        target_session: str | None = None
+        root_tree: dict[str, Any] | None = None
+        norm_page_url = _norm_url_for_match(page_url)
+        origin_matches: list[tuple[str, dict[str, Any]]] = []
+        for sess in candidate_sessions:
+            try:
+                tree_resp = await asyncio.wait_for(send(sess, "Page.getFrameTree"), timeout=0.4)
+            except (FxfetchError, CDPCommandError, TimeoutError, ValueError):
+                continue
+            cand_tree = tree_resp.get("frameTree") if isinstance(tree_resp, dict) else None
+            cand_frame = cand_tree.get("frame") if isinstance(cand_tree, dict) else None
+            if not isinstance(cand_tree, dict) or not isinstance(cand_frame, dict):
+                continue
+            cand_url = str(cand_frame.get("url") or "")
+            if cand_url == page_url or _norm_url_for_match(cand_url) == norm_page_url:
+                target_session = sess
+                root_tree = cand_tree
+                break
+            if _safe_origin(cand_url) == page_origin:
+                origin_matches.append((sess, cand_tree))
+        if target_session is None and len(origin_matches) == 1:
+            target_session, root_tree = origin_matches[0]
+        if target_session is None or root_tree is None:
+            return [] if isolated_world_supported else None
+
+        frame_ids: list[str] = []
+        queue: list[dict[str, Any]] = [root_tree]
+        while queue and len(frame_ids) < 16:
+            node = queue.pop(0)
+            finfo = node.get("frame") if isinstance(node, dict) else None
+            if isinstance(finfo, dict) and isinstance(finfo.get("id"), str):
+                furl = str(finfo.get("url") or "")
+                forigin = _safe_origin(furl)
+                if not frame_ids or forigin == page_origin:
+                    frame_ids.append(finfo["id"])
+            children = node.get("childFrames") if isinstance(node, dict) else None
+            if isinstance(children, list):
+                queue.extend(c for c in children if isinstance(c, dict))
+
+        created_any_world = False
+        results_out: list[dict[str, Any]] = []
+        for idx, fid in enumerate(frame_ids):
+            check()
+            eval_budget = min(1.2, max(0.15, deadline - time.monotonic() - 0.05))
+            try:
+                world = await asyncio.wait_for(
+                    send(
+                        target_session,
+                        "Page.createIsolatedWorld",
+                        {
+                            "frameId": fid,
+                            "worldName": "fxfetch_visible_surface",
+                            "grantUniveralAccess": False,
+                        },
+                    ),
+                    timeout=min(0.4, eval_budget),
+                )
+                ctx_id = world.get("executionContextId") if isinstance(world, dict) else None
+                if type(ctx_id) is not int:
+                    continue
+                created_any_world = True
+                isolated_world_supported = True
+                if idx > 0:
+                    vis_resp = await asyncio.wait_for(
+                        send(
+                            target_session,
+                            "Runtime.evaluate",
+                            {
+                                "contextId": ctx_id,
+                                "expression": """(() => {
+                                    const fe = window.frameElement;
+                                    if (!fe) return true;
+                                    if (fe.hidden || fe.hasAttribute('hidden')) return false;
+                                    const s = window.getComputedStyle(fe);
+                                    return !(s && (s.display === 'none' || parseFloat(s.opacity) <= 0.01 || s.visibility === 'hidden' || s.visibility === 'collapse'));
+                                })()""",
+                                "returnByValue": True,
+                            },
+                        ),
+                        timeout=min(0.25, eval_budget),
+                    )
+                    if vis_resp.get("result", {}).get("value") is False:
+                        continue
+                eval_resp = await asyncio.wait_for(
+                    send(
+                        target_session,
+                        "Runtime.evaluate",
+                        {
+                            "contextId": ctx_id,
+                            "expression": EXTRACT_VISIBLE_SURFACE_JS,
+                            "returnByValue": True,
+                            "timeout": int(min(1000, max(150, eval_budget * 1000))),
+                        },
+                    ),
+                    timeout=eval_budget,
+                )
+                val = eval_resp.get("result", {}).get("value") if isinstance(eval_resp, dict) else None
+                if isinstance(val, dict):
+                    results_out.append(val)
+            except (FxfetchError, CDPCommandError, TimeoutError, ValueError):
+                frame_gaps.append("visible_frame_eval_failed")
+                sideload_collector.add_gap("visible_frame_eval_failed")
+                emit_sideload_events(
+                    [
+                        (
+                            "sideload_signal_gap",
+                            {"code": "visible_frame_eval_failed", "source_url": redact_handoff_url(page_url)},
+                        )
+                    ]
+                )
+        if not created_any_world:
+            return [] if isolated_world_supported else None
+        return results_out
+
+    async def capture_visible_surface(pages: list[Page], *, settle: bool = False) -> None:
+        """Capture bounded rendered visible text/controls across main and same-origin visible frames."""
+        for page in pages:
+            check()
+            if page.is_closed():
+                continue
+            source = page.url
+            page_origin = _safe_origin(source)
+            if page_origin is None or page_origin[0] not in {"http", "https"}:
+                continue
+            safe_source = redact_handoff_url(source)
+            frame_gaps: list[str] = []
+            if settle:
+                settle_budget = min(0.30, max(0.05, deadline - time.monotonic() - 0.1))
+                try:
+                    await asyncio.wait_for(
+                        page.evaluate(
+                            """() => new Promise(resolve => {
+                                const done = () => requestAnimationFrame(() => setTimeout(resolve, 35));
+                                if (document.readyState !== 'loading') { done(); return; }
+                                const timer = setTimeout(done, 180);
+                                document.addEventListener('DOMContentLoaded', () => { clearTimeout(timer); done(); }, { once: true });
+                            })"""
+                        ),
+                        timeout=settle_budget,
+                    )
+                except (PlaywrightError, TimeoutError, FxfetchError, ValueError):
+                    frame_gaps.append("visible_text_settle_timeout")
+                    sideload_collector.add_gap("visible_text_settle_timeout")
+                    emit_sideload_events(
+                        [("sideload_signal_gap", {"code": "visible_text_settle_timeout", "source_url": safe_source})]
+                    )
+
+            isolated_results = await _eval_isolated_visible_surface(source, page_origin, frame_gaps)
+            frame_results: list[dict[str, Any]] = []
+            if isolated_results is not None:
+                frame_results = isolated_results
+            else:
+                frames = getattr(page, "frames", ()) or ()
+                main_frame = getattr(page, "main_frame", None)
+                for frame in frames[:16]:
+                    check()
+                    is_detached_fn = getattr(frame, "is_detached", None)
+                    if callable(is_detached_fn) and is_detached_fn():
+                        continue
+                    if main_frame is not None and frame != main_frame:
+                        if _safe_origin(frame.url) != page_origin:
+                            continue
+                        frame_el = None
+                        try:
+                            frame_el = await asyncio.wait_for(frame.frame_element(), timeout=0.15)
+                            frame_visible = await asyncio.wait_for(
+                                frame_el.evaluate(
+                                    """el => {
+                                        if (el.hidden) return false;
+                                        const s = window.getComputedStyle(el);
+                                        return !(s && (s.display === 'none' || s.opacity === '0' || s.visibility === 'hidden' || s.visibility === 'collapse'));
+                                    }"""
+                                ),
+                                timeout=0.15,
+                            )
+                            if not frame_visible:
+                                continue
+                        except (PlaywrightError, TimeoutError, ValueError):
+                            frame_gaps.append("visible_child_frame_check_failed")
+                            sideload_collector.add_gap("visible_child_frame_check_failed")
+                            emit_sideload_events(
+                                [("sideload_signal_gap", {"code": "visible_child_frame_check_failed"})]
+                            )
+                            continue
+                        finally:
+                            if frame_el is not None:
+                                try:
+                                    await asyncio.wait_for(frame_el.dispose(), timeout=0.15)
+                                except (PlaywrightError, TimeoutError):
+                                    sideload_collector.add_gap("visible_frame_handle_dispose_failed")
+                    eval_budget = min(1.2, max(0.15, deadline - time.monotonic() - 0.05))
+                    try:
+                        extracted = await asyncio.wait_for(
+                            frame.evaluate(EXTRACT_VISIBLE_SURFACE_JS),
+                            timeout=eval_budget,
+                        )
+                        if isinstance(extracted, dict):
+                            frame_results.append(extracted)
+                    except (PlaywrightError, TimeoutError, AssertionError, ValueError):
+                        frame_gaps.append("visible_frame_eval_failed")
+                        sideload_collector.add_gap("visible_frame_eval_failed")
+                        emit_sideload_events(
+                            [("sideload_signal_gap", {"code": "visible_frame_eval_failed", "source_url": safe_source})]
+                        )
+            if frame_results:
+                emit_sideload_events(
+                    sideload_collector.record_visible_surface(
+                        source_url=safe_source,
+                        frame_results=frame_results,
+                        extra_gaps=frame_gaps,
+                    )
+                )
 
     async def snapshot_and_qr(
         pages: list[Page], *, scan_qr: bool = True, dom_package_sources: set[str] | None = None
@@ -1330,7 +1742,7 @@ async def capture_browser(
                     "device_verification_required" if gate_rejected else "challenge_detected",
                     target_id=target_info.get("targetInfo", {}).get("targetId"),
                 )
-            if gate_rejected and purpose != "web":
+            if gate_rejected and purpose != "web" and not result.artifacts:
                 snapshots.pop(source, None)
                 if source not in (dom_package_sources or set()):
                     raise FxfetchError(
@@ -1451,6 +1863,7 @@ async def capture_browser(
                 if interactions >= 4:
                     raise FxfetchError("interaction_limit", "QR navigation budget exhausted")
                 interactions += 1
+                await _capture_visible_pre_nav(pages)
                 followed_qr.add(candidate.url)
                 emit(
                     "redirect",
@@ -1672,7 +2085,20 @@ async def capture_browser(
                     )
             finally:
                 try:
-                    if (purpose == "web" or not result.artifacts) and not cancel.is_set() and deadline - time.monotonic() > 0.5:
+                    if not cancel.is_set() and deadline - time.monotonic() > 0.4:
+                        try:
+                            await asyncio.wait_for(
+                                capture_visible_surface(context.pages, settle=True),
+                                timeout=min(1.5, max(0.3, deadline - time.monotonic() - 0.1)),
+                            )
+                        except (FxfetchError, PlaywrightError, TimeoutError, OSError, ValueError, UnicodeError):
+                            sideload_collector.add_gap("visible_text_final_capture_failed")
+                            emit_sideload_events(
+                                [("sideload_signal_gap", {"code": "visible_text_final_capture_failed"})]
+                            )
+                            result.gaps.append("visible_text_final_capture_failed")
+                    emit_sideload_events(sideload_collector.flush_final_stats())
+                    if (purpose == "web" or not result.artifacts or not snapshots) and not cancel.is_set() and deadline - time.monotonic() > 0.5:
                         try:
                             await asyncio.wait_for(snapshot_and_qr(context.pages, scan_qr=False), timeout=0.5)
                         except (FxfetchError, PlaywrightError, TimeoutError, OSError):
@@ -1741,4 +2167,7 @@ async def capture_browser(
     if web_observer is not None:
         result.gaps.extend(web_observer.gaps)
     result.gaps = list(dict.fromkeys([*result.gaps, *observed_page_challenges.values()]))
+    result.rendered_visible_text = sideload_collector.rendered_visible_text
+    result.clipboard_writes = list(sideload_collector.clipboard_events)
+    result.download_triggers = list(sideload_collector.download_triggers)
     return result

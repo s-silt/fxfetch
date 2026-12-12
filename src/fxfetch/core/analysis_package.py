@@ -13,6 +13,7 @@ from .analysis_handoff import write_handoff
 from .analysis_har import json_bytes, project_har
 from .analysis_materials import MaterialSources, analysis_suffix
 from .landing_review import LandingReview
+from .sideload_signals import project_sideload_handoff_signals
 from .task_evidence_provenance import parse_observations
 from .task_evidence_schema import MAX_TASK_OBSERVATIONS_BYTES
 from .task_evidence_verify import verify_task_archive
@@ -139,6 +140,7 @@ def prepare_analysis(
             },
             "target_app_attribution_verified": False,
         }
+        receipt.update(project_sideload_handoff_signals(manifest, rows))
         receipt["evidence_handoff"] = write_handoff(output, receipt, rows)
         write_receipt(output, receipt)
         return receipt
